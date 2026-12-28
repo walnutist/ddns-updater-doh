@@ -4,7 +4,6 @@ on:
   push:
     tags:
       - 'v*-doh.*'
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,13 +14,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
         with:
           repository: qdm12/ddns-updater
           ref: v2.10.0
           path: src
-      - name: Apply DoH patch
-        run: git -C src apply --verbose "$GITHUB_WORKSPACE/patches/doh-v2.10.0.patch"
+      - name: Download and apply DoH patch
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/${{ github.repository }}/main/patches/doh-v2.10.0.patch" -o doh.patch
+          git -C src apply ../doh.patch
       - uses: actions/setup-go@v5
         with:
           go-version-file: src/go.mod
