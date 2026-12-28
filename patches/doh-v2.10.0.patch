@@ -1,0 +1,658 @@
+diff --git a/README.md b/README.md
+index 9436ec8..c716ac6 100644
+--- a/README.md
++++ b/README.md
+@@ -304,6 +304,7 @@ Note that:
+ | `BACKUP_PERIOD` | `0` | Set to a period (i.e. `72h15m`) to enable zip backups of data/config.json and data/updates.json in a zip file |
+ | `BACKUP_DIRECTORY` | `/updater/data` | Directory to write backup zip files to if `BACKUP_PERIOD` is not `0`. |
+ | `RESOLVER_ADDRESS` | Your network DNS | A plaintext DNS address to use to resolve your domain names defined in your settings only. For example it can be `1.1.1.1:53`. This is useful for split dns, see [#389](https://github.com/qdm12/ddns-updater/issues/389) |
++| `RESOLVER_DOH_URL` | | A [DNS over HTTPS](https://datatracker.ietf.org/doc/html/rfc8484) server URL to resolve the provider and domain names with, for example `https://cloudflare-dns.com/dns-query`. It takes precedence over `RESOLVER_ADDRESS` and the system DNS. This is useful when the local DNS servers do not resolve some names, or when plain DNS on port 53 is blocked on the network |
+ | `LOG_LEVEL` | `info` | Level of logging, `debug`, `info`, `warning` or `error` |
+ | `LOG_CALLER` | `hidden` | Show caller per log line, `hidden` or `short` |
+ | `SHOUTRRR_ADDRESSES` | | (optional) Comma separated list of [Shoutrrr addresses](https://containrrr.dev/shoutrrr/v0.8/services/overview/) (notification services) |
+diff --git a/cmd/ddns-updater/main.go b/cmd/ddns-updater/main.go
+index d627214..fe6b2cb 100644
+--- a/cmd/ddns-updater/main.go
++++ b/cmd/ddns-updater/main.go
+@@ -2,7 +2,9 @@ package main
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
++	"net"
+ 	"net/http"
+ 	"os"
+ 	"os/signal"
+@@ -164,7 +166,21 @@ func _main(ctx context.Context, reader *reader.Reader, args []string, logger log
+ 
+ 	logProvidersCount(len(providers), logger)
+ 
+-	client := &http.Client{Timeout: config.Client.Timeout}
++	resolverSettings := resolver.Settings{
++		Address: config.Resolver.Address,
++		Timeout: config.Resolver.Timeout,
++		DOHURL:  config.Resolver.DOHURL,
++	}
++	hostResolver, err := resolver.New(resolverSettings)
++	if err != nil {
++		return fmt.Errorf("creating resolver: %w", err)
++	}
++
++	client, err := newHTTPClient(config.Client.Timeout, hostResolver,
++		*config.Resolver.DOHURL != "")
++	if err != nil {
++		return fmt.Errorf("creating HTTP client: %w", err)
++	}
+ 	defer client.CloseIdleConnections()
+ 
+ 	err = health.CheckHTTP(ctx, client)
+@@ -194,23 +210,15 @@ func _main(ctx context.Context, reader *reader.Reader, args []string, logger log
+ 		return err
+ 	}
+ 
+-	resolverSettings := resolver.Settings{
+-		Address: config.Resolver.Address,
+-		Timeout: config.Resolver.Timeout,
+-	}
+-	resolver, err := resolver.New(resolverSettings)
+-	if err != nil {
+-		return fmt.Errorf("creating resolver: %w", err)
+-	}
+-
+ 	hioClient := healthchecksio.New(client, config.Health.HealthchecksioBaseURL,
+ 		*config.Health.HealthchecksioUUID)
+ 
+ 	updater := update.NewUpdater(db, client, shoutrrrClient, logger, timeNow)
+ 	updaterService := update.NewService(db, updater, ipGetter, config.Update.Period,
+-		config.Update.Cooldown, logger, resolver, timeNow, hioClient)
++		config.Update.Cooldown, logger, hostResolver, timeNow, hioClient)
+ 
+-	healthServer, err := createHealthServer(db, resolver, logger, *config.Health.ServerAddress)
++	healthServer, err := createHealthServer(db, resolver.NewIPResolver(hostResolver), logger,
++		*config.Health.ServerAddress)
+ 	if err != nil {
+ 		return fmt.Errorf("creating health server: %w", err)
+ 	}
+@@ -352,6 +360,67 @@ func exitHealthchecksio(hioClient *healthchecksio.Client,
+ 	}
+ }
+ 
++// newHTTPClient creates the HTTP client used to contact the providers.
++// When a DNS over HTTPS resolver is used, the host names are resolved
++// through it, since the local DNS servers may not resolve them, for
++// example when they filter dynamic DNS domains.
++func newHTTPClient(timeout time.Duration, lookupIPer resolver.LookupIPer,
++	useDoH bool,
++) (client *http.Client, err error) {
++	defaultTransport, ok := http.DefaultTransport.(*http.Transport)
++	if !ok {
++		return nil, errors.New("default HTTP transport is not a *http.Transport")
++	}
++
++	transport := defaultTransport.Clone()
++	if useDoH {
++		transport.DialContext = dohDialContext(lookupIPer)
++	}
++
++	return &http.Client{
++		Timeout:   timeout,
++		Transport: transport,
++	}, nil
++}
++
++func dohDialContext(lookupIPer resolver.LookupIPer) (
++	dialContext func(ctx context.Context, network, addr string) (conn net.Conn, err error),
++) {
++	dialer := &net.Dialer{Timeout: 10 * time.Second}
++
++	return func(ctx context.Context, network, addr string) (conn net.Conn, err error) {
++		host, port, err := net.SplitHostPort(addr)
++		if err != nil {
++			return nil, fmt.Errorf("splitting host and port from %s: %w", addr, err)
++		}
++
++		lookupNetwork := "ip"
++		switch network {
++		case "tcp4":
++			lookupNetwork = "ip4"
++		case "tcp6":
++			lookupNetwork = "ip6"
++		}
++
++		addresses, err := lookupIPer.LookupNetIP(ctx, lookupNetwork, host)
++		if err != nil {
++			return nil, fmt.Errorf("resolving %s: %w", host, err)
++		}
++
++		errs := make([]error, 0, len(addresses))
++		for _, address := range addresses {
++			conn, err := dialer.DialContext(ctx, network,
++				net.JoinHostPort(address.String(), port))
++			if err == nil {
++				return conn, nil
++			}
++			errs = append(errs, err)
++		}
++
++		return nil, fmt.Errorf("dialing %s: %w", addr, errors.Join(errs...))
++	}
++}
++
+ //nolint:ireturn
+ func createHealthServer(db health.AllSelecter, resolver health.LookupIPer,
+ 	logger log.LoggerInterface, serverAddress string) (
+diff --git a/internal/config/resolver.go b/internal/config/resolver.go
+index 9d0522b..3a6729a 100644
+--- a/internal/config/resolver.go
++++ b/internal/config/resolver.go
+@@ -4,6 +4,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"net"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/qdm12/gosettings"
+@@ -14,12 +15,18 @@ import (
+ type Resolver struct {
+ 	Address *string
+ 	Timeout time.Duration
++	// DOHURL is the DNS over HTTPS server URL to use, for example
++	// https://cloudflare-dns.com/dns-query. It is useful when the local
++	// DNS servers do not resolve the names needed, or when plain DNS on
++	// port 53 is blocked on the network. It is empty when not used.
++	DOHURL *string
+ }
+ 
+ func (r *Resolver) setDefaults() {
+ 	r.Address = gosettings.DefaultPointer(r.Address, "")
+ 	const defaultTimeout = 5 * time.Second
+ 	r.Timeout = gosettings.DefaultComparable(r.Timeout, defaultTimeout)
++	r.DOHURL = gosettings.DefaultPointer(r.DOHURL, "")
+ }
+ 
+ var (
+@@ -49,6 +56,10 @@ func (r Resolver) Validate() (err error) {
+ 			ErrTimeoutTooLow, r.Timeout, minTimeout)
+ 	}
+ 
++	if *r.DOHURL != "" && !strings.HasPrefix(*r.DOHURL, "https://") {
++		return fmt.Errorf("DNS over HTTPS URL must start with https://: %s", *r.DOHURL)
++	}
++
+ 	return nil
+ }
+ 
+@@ -57,12 +68,17 @@ func (r Resolver) String() string {
+ }
+ 
+ func (r Resolver) ToLinesNode() *gotree.Node {
+-	if *r.Address == "" {
++	if *r.Address == "" && *r.DOHURL == "" {
+ 		return gotree.New("Resolver: use Go default resolver")
+ 	}
+ 
+ 	node := gotree.New("Resolver")
+-	node.Appendf("Address: %s", *r.Address)
++	if *r.Address != "" {
++		node.Appendf("Address: %s", *r.Address)
++	}
++	if *r.DOHURL != "" {
++		node.Appendf("DNS over HTTPS URL: %s", *r.DOHURL)
++	}
+ 	node.Appendf("Timeout: %s", r.Timeout)
+ 	return node
+ }
+@@ -75,6 +91,7 @@ func (r *Resolver) read(reader *reader.Reader) (err error) {
+ 			*r.Address += ":53"
+ 		}
+ 	}
++	r.DOHURL = reader.Get("RESOLVER_DOH_URL")
+ 	r.Timeout, err = reader.Duration("RESOLVER_TIMEOUT")
+ 	return err
+ }
+diff --git a/internal/doh/doh.go b/internal/doh/doh.go
+new file mode 100644
+index 0000000..520155a
+--- /dev/null
++++ b/internal/doh/doh.go
+@@ -0,0 +1,233 @@
++// Package doh provides a DNS over HTTPS resolver, which is useful when
++// the local DNS servers do not resolve the names needed, or when plain
++// DNS on port 53 is blocked on the network.
++package doh
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"net/http"
++	"net/netip"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/miekg/dns"
++)
++
++// Client is a DNS over HTTPS resolver client, as defined by RFC 8484.
++type Client struct {
++	url     string
++	timeout time.Duration
++	client  *http.Client
++
++	mutex sync.Mutex
++	cache map[string]cacheEntry
++}
++
++type cacheEntry struct {
++	addresses []netip.Addr
++	expiresAt time.Time
++}
++
++const (
++	contentTypeDNSMessage = "application/dns-message"
++	cacheDefaultTTL       = 60 * time.Second
++	cacheMaxTTL           = 10 * time.Minute
++)
++
++// Option is an option to create a DNS over HTTPS client.
++type Option func(client *Client)
++
++// WithHTTPClient sets the HTTP client used to send the DNS over HTTPS
++// requests. It is mostly useful for testing.
++func WithHTTPClient(httpClient *http.Client) Option {
++	return func(client *Client) {
++		client.client = httpClient
++	}
++}
++
++// New creates a new DNS over HTTPS client.
++func New(url string, timeout time.Duration, options ...Option) (client *Client, err error) {
++	if url == "" {
++		return nil, errors.New("DNS over HTTPS URL is empty")
++	}
++
++	if !strings.HasPrefix(url, "https://") {
++		return nil, fmt.Errorf("DNS over HTTPS URL %q must start with https://", url)
++	}
++
++	if timeout <= 0 {
++		timeout = 5 * time.Second
++	}
++
++	client = &Client{
++		url:     url,
++		timeout: timeout,
++		client: &http.Client{
++			Timeout: timeout,
++			Transport: &http.Transport{
++				// The DNS over HTTPS server name must be resolved
++				// through the regular resolver.
++				ForceAttemptHTTP2: true,
++			},
++		},
++		cache: make(map[string]cacheEntry),
++	}
++
++	for _, option := range options {
++		option(client)
++	}
++
++	return client, nil
++}
++
++// LookupNetIP resolves the host name given, and returns the IP addresses
++// matching the network given, which can be "ip", "ip4" or "ip6".
++func (c *Client) LookupNetIP(ctx context.Context, network, host string) (
++	addresses []netip.Addr, err error,
++) {
++	if host == "" {
++		return nil, errors.New("host is empty")
++	}
++
++	if net.ParseIP(host) != nil { // already an IP address
++		address, err := netip.ParseAddr(host)
++		if err != nil {
++			return nil, fmt.Errorf("parsing IP address %q: %w", host, err)
++		}
++		return []netip.Addr{address}, nil
++	}
++
++	switch network {
++	case "ip", "ip4", "ip6":
++	default:
++		return nil, fmt.Errorf("network %q is not supported", network)
++	}
++
++	c.mutex.Lock()
++	entry, ok := c.cache[network+"/"+host]
++	c.mutex.Unlock()
++	if ok && time.Now().Before(entry.expiresAt) {
++		return entry.addresses, nil
++	}
++
++	addresses, err = c.query(ctx, network, host)
++	if err != nil {
++		return nil, err
++	}
++
++	c.mutex.Lock()
++	c.cache[network+"/"+host] = cacheEntry{
++		addresses: addresses,
++		expiresAt: time.Now().Add(cacheDefaultTTL),
++	}
++	c.mutex.Unlock()
++
++	return addresses, nil
++}
++
++func (c *Client) query(ctx context.Context, network, host string) (
++	addresses []netip.Addr, err error,
++) {
++	var queryTypes []uint16
++	switch network {
++	case "ip4":
++		queryTypes = []uint16{dns.TypeA}
++	case "ip6":
++		queryTypes = []uint16{dns.TypeAAAA}
++	default:
++		queryTypes = []uint16{dns.TypeA, dns.TypeAAAA}
++	}
++
++	for _, queryType := range queryTypes {
++		found, err := c.queryType(ctx, host, queryType)
++		if err != nil {
++			return nil, err
++		}
++		addresses = append(addresses, found...)
++	}
++
++	if len(addresses) == 0 {
++		// Use the same error message as the Go resolver, so that
++		// callers can detect a name which does not exist.
++		return nil, &net.DNSError{
++			Err:        "no such host",
++			Name:       host,
++			IsNotFound: true,
++		}
++	}
++
++	return addresses, nil
++}
++
++func (c *Client) queryType(ctx context.Context, host string, queryType uint16) (
++	addresses []netip.Addr, err error,
++) {
++	message := new(dns.Msg)
++	message.SetQuestion(dns.Fqdn(host), queryType)
++	message.RecursionDesired = true
++
++	packed, err := message.Pack()
++	if err != nil {
++		return nil, fmt.Errorf("packing DNS query: %w", err)
++	}
++
++	ctx, cancel := context.WithTimeout(ctx, c.timeout)
++	defer cancel()
++
++	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url,
++		bytes.NewReader(packed))
++	if err != nil {
++		return nil, fmt.Errorf("creating DNS over HTTPS request: %w", err)
++	}
++	request.Header.Set("Content-Type", contentTypeDNSMessage)
++	request.Header.Set("Accept", contentTypeDNSMessage)
++
++	response, err := c.client.Do(request)
++	if err != nil {
++		return nil, fmt.Errorf("sending DNS over HTTPS request: %w", err)
++	}
++	defer response.Body.Close()
++
++	if response.StatusCode != http.StatusOK {
++		return nil, fmt.Errorf("DNS over HTTPS server returned status %d", response.StatusCode)
++	}
++
++	body := new(bytes.Buffer)
++	_, err = body.ReadFrom(response.Body)
++	if err != nil {
++		return nil, fmt.Errorf("reading DNS over HTTPS response body: %w", err)
++	}
++
++	responseMessage := new(dns.Msg)
++	err = responseMessage.Unpack(body.Bytes())
++	if err != nil {
++		return nil, fmt.Errorf("unpacking DNS over HTTPS response: %w", err)
++	}
++
++	if responseMessage.Rcode != dns.RcodeSuccess {
++		return nil, fmt.Errorf("DNS over HTTPS server returned code %s",
++			dns.RcodeToString[responseMessage.Rcode])
++	}
++
++	for _, answer := range responseMessage.Answer {
++		switch record := answer.(type) {
++		case *dns.A:
++			address, ok := netip.AddrFromSlice(record.A.To4())
++			if ok {
++				addresses = append(addresses, address)
++			}
++		case *dns.AAAA:
++			address, ok := netip.AddrFromSlice(record.AAAA.To16())
++			if ok {
++				addresses = append(addresses, address)
++			}
++		}
++	}
++
++	return addresses, nil
++}
+diff --git a/internal/doh/doh_test.go b/internal/doh/doh_test.go
+new file mode 100644
+index 0000000..cec80a0
+--- /dev/null
++++ b/internal/doh/doh_test.go
+@@ -0,0 +1,110 @@
++package doh
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/miekg/dns"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func Test_Client_LookupNetIP(t *testing.T) {
++	t.Parallel()
++
++	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		assert.Equal(t, contentTypeDNSMessage, r.Header.Get("Content-Type"))
++
++		query := new(dns.Msg)
++		body, err := io.ReadAll(r.Body)
++		require.NoError(t, err)
++		require.NoError(t, query.Unpack(body))
++
++		require.Len(t, query.Question, 1)
++		question := query.Question[0]
++
++		response := new(dns.Msg)
++		response.SetReply(query)
++		if question.Name == "known.example.com." {
++			switch question.Qtype {
++			case dns.TypeA:
++				record, err := dns.NewRR(question.Name + " 60 IN A 1.2.3.4")
++				require.NoError(t, err)
++				response.Answer = append(response.Answer, record)
++			case dns.TypeAAAA:
++				record, err := dns.NewRR(question.Name + " 60 IN AAAA 2001:db8::1")
++				require.NoError(t, err)
++				response.Answer = append(response.Answer, record)
++			}
++		}
++
++		packed, err := response.Pack()
++		require.NoError(t, err)
++		w.Header().Set("Content-Type", contentTypeDNSMessage)
++		_, _ = w.Write(packed)
++	}))
++	defer server.Close()
++
++	client, err := New(server.URL, 5*time.Second, WithHTTPClient(server.Client()))
++	require.NoError(t, err)
++
++	ctx := context.Background()
++
++	t.Run("IPv4", func(t *testing.T) {
++		addresses, err := client.LookupNetIP(ctx, "ip4", "known.example.com")
++		require.NoError(t, err)
++		require.Len(t, addresses, 1)
++		assert.Equal(t, "1.2.3.4", addresses[0].String())
++	})
++
++	t.Run("IPv6", func(t *testing.T) {
++		addresses, err := client.LookupNetIP(ctx, "ip6", "known.example.com")
++		require.NoError(t, err)
++		require.Len(t, addresses, 1)
++		assert.Equal(t, "2001:db8::1", addresses[0].String())
++	})
++
++	t.Run("both", func(t *testing.T) {
++		addresses, err := client.LookupNetIP(ctx, "ip", "known.example.com")
++		require.NoError(t, err)
++		assert.Len(t, addresses, 2)
++	})
++
++	t.Run("unknown name", func(t *testing.T) {
++		_, err := client.LookupNetIP(ctx, "ip4", "unknown.example.com")
++		require.Error(t, err)
++		// The error message must end with "no such host" so that
++		// callers can detect a name which does not exist.
++		assert.Contains(t, err.Error(), "no such host")
++	})
++
++	t.Run("IP address given", func(t *testing.T) {
++		addresses, err := client.LookupNetIP(ctx, "ip", "1.2.3.4")
++		require.NoError(t, err)
++		require.Len(t, addresses, 1)
++		assert.Equal(t, "1.2.3.4", addresses[0].String())
++	})
++
++	t.Run("invalid network", func(t *testing.T) {
++		_, err := client.LookupNetIP(ctx, "udp", "known.example.com")
++		require.Error(t, err)
++	})
++}
++
++func Test_New(t *testing.T) {
++	t.Parallel()
++
++	_, err := New("", time.Second)
++	require.Error(t, err)
++
++	_, err = New("http://cloudflare-dns.com/dns-query", time.Second)
++	require.Error(t, err)
++
++	client, err := New("https://cloudflare-dns.com/dns-query", time.Second)
++	require.NoError(t, err)
++	assert.NotNil(t, client)
++}
+diff --git a/internal/resolver/resolver.go b/internal/resolver/resolver.go
+index 4112ef2..c5d7ff3 100644
+--- a/internal/resolver/resolver.go
++++ b/internal/resolver/resolver.go
+@@ -4,15 +4,63 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"net"
++	"net/netip"
++
++	"github.com/qdm12/ddns-updater/internal/doh"
+ )
+ 
+-func New(settings Settings) (resolver *net.Resolver, err error) {
++// LookupIPer resolves host names to IP addresses.
++type LookupIPer interface {
++	LookupNetIP(ctx context.Context, network, host string) (ips []netip.Addr, err error)
++}
++
++// IPResolver adapts a LookupIPer to resolve host names to net.IP addresses.
++type IPResolver struct {
++	lookupIPer LookupIPer
++}
++
++// NewIPResolver creates an IPResolver from the lookupIPer given.
++func NewIPResolver(lookupIPer LookupIPer) IPResolver {
++	return IPResolver{lookupIPer: lookupIPer}
++}
++
++// LookupIP resolves the host name given and returns its IP addresses.
++func (r IPResolver) LookupIP(ctx context.Context, network, host string) (
++	ips []net.IP, err error,
++) {
++	addresses, err := r.lookupIPer.LookupNetIP(ctx, network, host)
++	if err != nil {
++		return nil, err
++	}
++
++	ips = make([]net.IP, 0, len(addresses))
++	for _, address := range addresses {
++		ips = append(ips, net.IP(address.AsSlice()))
++	}
++
++	return ips, nil
++}
++
++// New creates a resolver to look up host names.
++// If a DNS over HTTPS URL is set, it is used to resolve the host names,
++// since it bypasses any local DNS server filtering or blocking.
++// Otherwise, the Go default resolver is used, or the resolver at the
++// address given if it is set.
++func New(settings Settings) (resolver LookupIPer, err error) {
+ 	settings.setDefaults()
+ 	err = settings.validate()
+ 	if err != nil {
+ 		return nil, fmt.Errorf("validating settings: %w", err)
+ 	}
+ 
++	if *settings.DOHURL != "" {
++		dohClient, err := doh.New(*settings.DOHURL, settings.Timeout)
++		if err != nil {
++			return nil, fmt.Errorf("creating DNS over HTTPS client: %w", err)
++		}
++		return dohClient, nil
++	}
++
+ 	if *settings.Address == "" {
+ 		return net.DefaultResolver, nil
+ 	}
+diff --git a/internal/resolver/settings.go b/internal/resolver/settings.go
+index 9e771da..2d7ab8a 100644
+--- a/internal/resolver/settings.go
++++ b/internal/resolver/settings.go
+@@ -12,12 +12,15 @@ import (
+ type Settings struct {
+ 	Address *string
+ 	Timeout time.Duration
++	// DOHURL is the DNS over HTTPS server URL to use, if any.
++	DOHURL *string
+ }
+ 
+ func (s *Settings) setDefaults() {
+ 	s.Address = gosettings.DefaultPointer(s.Address, "")
+ 	const defaultTimeout = 5 * time.Second
+ 	s.Timeout = gosettings.DefaultComparable(s.Timeout, defaultTimeout)
++	s.DOHURL = gosettings.DefaultPointer(s.DOHURL, "")
+ }
+ 
+ var (
